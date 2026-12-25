@@ -6,8 +6,28 @@ const { spawn } = require("child_process");
 const PORT = process.env.PORT || 3001;
 const CACHE_DIR = "/tmp/cache";
 const ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const COOKIE_FILE = "/tmp/yt-cookies.txt";
 
 fs.mkdirSync(CACHE_DIR, { recursive: true });
+
+// Optional: set YT_COOKIES env var on Render if YouTube bot-checks Render's IP
+if (process.env.YT_COOKIES && process.env.YT_COOKIES.trim()) {
+  fs.writeFileSync(COOKIE_FILE, process.env.YT_COOKIES, "utf8");
+  console.log("Loaded YT_COOKIES from environment");
+}
+
+function getYtBaseArgs() {
+  const args = [
+    "--no-playlist",
+    "--no-warnings",
+    "--js-runtimes", "node",
+    "--extractor-args", "youtube:player_client=android_vr,tv_embedded,web_safari,default",
+  ];
+  if (fs.existsSync(COOKIE_FILE)) {
+    args.push("--cookies", COOKIE_FILE);
+  }
+  return args;
+}
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
@@ -27,7 +47,28 @@ http.createServer((req, res) => {
     return;
   }
 
-  // 2) YouTube search endpoint
+  // 2) Diagnostic endpoint: open /debug?id=aBkTkxKDduc in a browser to see exact yt-dlp output
+  if (url.pathname === "/debug") {
+    const id = (url.searchParams.get("id") || "aBkTkxKDduc").trim();
+    if (!ID_RE.test(id)) {
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      res.end("Invalid video id");
+      return;
+    }
+    const args = [...getYtBaseArgs(), "-F", `https://www.youtube.com/watch?v=${id}`];
+    const proc = spawn("yt-dlp", args);
+    let out = "";
+    let err = "";
+    proc.stdout.on("data", (c) => (out += c.toString()));
+    proc.stderr.on("data", (c) => (err += c.toString()));
+    proc.on("close", (code) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end(`EXIT: ${code}\nARGS: ${args.join(" ")}\n\n--- STDERR ---\n${err}\n--- STDOUT ---\n${out}`);
+    });
+    return;
+  }
+
+  // 3) YouTube search endpoint
   if (url.pathname === "/search") {
     const q = (url.searchParams.get("q") || "").trim();
     if (!q) return sendJson(res, 400, { results: [] });
@@ -36,13 +77,20 @@ http.createServer((req, res) => {
       "--no-warnings",
       "--flat-playlist",
       "--dump-json",
+      "--js-runtimes", "node",
       `ytsearch8:${q}`,
     ]);
 
     let out = "";
+    let err = "";
     proc.stdout.on("data", (chunk) => (out += chunk.toString()));
-    proc.on("error", () => sendJson(res, 500, { results: [] }));
-    proc.on("close", () => {
+    proc.stderr.on("data", (chunk) => (err += chunk.toString()));
+    proc.on("error", (e) => {
+      console.error("[search] spawn error:", e.message);
+      sendJson(res, 500, { results: [] });
+    });
+    proc.on("close", (code) => {
+      if (code !== 0) console.error(`[search] exit=${code} q=${q} stderr=${err.trim()}`);
       const results = [];
       for (const line of out.split("\n")) {
         if (!line.trim()) continue;
@@ -63,7 +111,7 @@ http.createServer((req, res) => {
     return;
   }
 
-  // 3) Convert YouTube audio -> 48kHz mono DFPWM (with /tmp caching)
+  // 4) Convert YouTube audio -> 48kHz mono DFPWM (with /tmp caching)
   if (url.pathname === "/stream") {
     const id = (url.searchParams.get("id") || "").trim();
     if (!ID_RE.test(id)) {
@@ -74,18 +122,24 @@ http.createServer((req, res) => {
 
     const cacheFile = path.join(CACHE_DIR, `${id}.dfpwm`);
     if (fs.existsSync(cacheFile) && fs.statSync(cacheFile).size > 0) {
+      console.log(`[stream] cache hit ${id}`);
       res.writeHead(200, { "Content-Type": "application/octet-stream" });
       fs.createReadStream(cacheFile).pipe(res);
       return;
     }
 
+    console.log(`[stream] start ${id}`);
     const tmpFile = `${cacheFile}.${Date.now()}.tmp`;
     const fileOut = fs.createWriteStream(tmpFile);
     let finishedCleanly = false;
+    let headersSent = false;
+    let bytesOut = 0;
+    let ytErr = "";
+    let ffErr = "";
 
     const yt = spawn("yt-dlp", [
-      "--no-warnings",
-      "-f", "bestaudio",
+      ...getYtBaseArgs(),
+      "-f", "bestaudio/best",
       "-o", "-",
       `https://www.youtube.com/watch?v=${id}`,
     ]);
@@ -99,13 +153,29 @@ http.createServer((req, res) => {
       "pipe:1",
     ]);
 
+    yt.stderr.on("data", (c) => {
+      ytErr += c.toString();
+      if (ytErr.length > 4000) ytErr = ytErr.slice(-4000);
+    });
+    ff.stderr.on("data", (c) => {
+      ffErr += c.toString();
+      if (ffErr.length > 4000) ffErr = ffErr.slice(-4000);
+    });
+
     yt.stdout.pipe(ff.stdin);
     yt.stdout.on("error", () => {});
     ff.stdin.on("error", () => {});
 
-    res.writeHead(200, { "Content-Type": "application/octet-stream" });
-    ff.stdout.pipe(res);
-    ff.stdout.pipe(fileOut);
+    // Wait for the first audio byte before sending HTTP 200
+    ff.stdout.on("data", (chunk) => {
+      if (!headersSent) {
+        headersSent = true;
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      }
+      bytesOut += chunk.length;
+      if (!res.destroyed) res.write(chunk);
+      fileOut.write(chunk);
+    });
 
     const cleanup = () => {
       try { yt.kill("SIGKILL"); } catch {}
@@ -117,18 +187,29 @@ http.createServer((req, res) => {
     };
 
     ff.on("close", (code) => {
-      if (code === 0 && !res.destroyed) {
+      if (code === 0 && bytesOut > 0 && !res.destroyed) {
         finishedCleanly = true;
+        console.log(`[stream] ok ${id} (${bytesOut} bytes)`);
+        res.end();
         fileOut.end(() => {
           fs.rename(tmpFile, cacheFile, () => {});
         });
       } else {
+        console.error(
+          `[stream] FAIL ${id} ffCode=${code} bytes=${bytesOut}\n  yt-dlp: ${ytErr.trim()}\n  ffmpeg: ${ffErr.trim()}`
+        );
         cleanup();
+        if (!headersSent && !res.destroyed) {
+          res.writeHead(502, { "Content-Type": "text/plain" });
+          res.end((ytErr || ffErr || "yt-dlp returned empty stream").trim().slice(0, 300));
+        } else if (!res.destroyed) {
+          res.end();
+        }
       }
     });
 
-    req.on("close", () => {
-      if (!finishedCleanly) cleanup();
+    res.on("close", () => {
+      if (!finishedCleanly && !res.writableEnded) cleanup();
     });
     return;
   }
