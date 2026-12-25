@@ -16,13 +16,16 @@ if (process.env.YT_COOKIES && process.env.YT_COOKIES.trim()) {
   console.log("Loaded YT_COOKIES from environment");
 }
 
-function getYtBaseArgs() {
+function getYtBaseArgs(overrideClient) {
   const args = [
     "--no-playlist",
     "--no-warnings",
     "--js-runtimes", "node",
-    "--extractor-args", "youtube:player_client=android_vr,tv_embedded,web_safari,default",
+    "--remote-components", "ejs:github",
   ];
+  if (overrideClient && overrideClient.trim()) {
+    args.push("--extractor-args", `youtube:player_client=${overrideClient.trim()}`);
+  }
   if (fs.existsSync(COOKIE_FILE)) {
     args.push("--cookies", COOKIE_FILE);
   }
@@ -47,15 +50,16 @@ http.createServer((req, res) => {
     return;
   }
 
-  // 2) Diagnostic endpoint: open /debug?id=aBkTkxKDduc in a browser to see exact yt-dlp output
+  // 2) Diagnostic endpoint: /debug?id=aBkTkxKDduc (&client=web optional)
   if (url.pathname === "/debug") {
     const id = (url.searchParams.get("id") || "aBkTkxKDduc").trim();
+    const client = url.searchParams.get("client") || "";
     if (!ID_RE.test(id)) {
       res.writeHead(400, { "Content-Type": "text/plain" });
       res.end("Invalid video id");
       return;
     }
-    const args = [...getYtBaseArgs(), "-F", `https://www.youtube.com/watch?v=${id}`];
+    const args = [...getYtBaseArgs(client), "-F", `https://www.youtube.com/watch?v=${id}`];
     const proc = spawn("yt-dlp", args);
     let out = "";
     let err = "";
