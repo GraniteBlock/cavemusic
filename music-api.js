@@ -7,10 +7,21 @@ const PORT = process.env.PORT || 3001;
 const CACHE_DIR = "/tmp/cache";
 const ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const COOKIE_FILE = "/tmp/yt-cookies.txt";
+const POT_URL = "http://127.0.0.1:4416";
 
 fs.mkdirSync(CACHE_DIR, { recursive: true });
 
-// Optional: set YT_COOKIES env var on Render if YouTube bot-checks Render's IP
+// Start local PO Token provider (bgutil) inside the same container
+if (fs.existsSync("/opt/bgutil/build/main.js")) {
+  const pot = spawn("node", ["/opt/bgutil/build/main.js", "--host", "127.0.0.1", "--port", "4416"], {
+    stdio: "inherit",
+  });
+  pot.on("error", (e) => console.error("[bgutil] spawn error:", e.message));
+  pot.on("exit", (code) => console.error("[bgutil] exited with code", code));
+  console.log("Started bgutil PO token provider on", POT_URL);
+}
+
+// Optional: YT_COOKIES env var on Render
 if (process.env.YT_COOKIES && process.env.YT_COOKIES.trim()) {
   fs.writeFileSync(COOKIE_FILE, process.env.YT_COOKIES, "utf8");
   console.log("Loaded YT_COOKIES from environment");
@@ -21,7 +32,7 @@ function getYtBaseArgs(overrideClient) {
     "--no-playlist",
     "--no-warnings",
     "--js-runtimes", "node",
-    "--remote-components", "ejs:github",
+    "--extractor-args", `youtubepot-bgutilhttp:base_url=${POT_URL}`,
   ];
   if (overrideClient && overrideClient.trim()) {
     args.push("--extractor-args", `youtube:player_client=${overrideClient.trim()}`);
@@ -43,14 +54,13 @@ function sendJson(res, status, data) {
 http.createServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
 
-  // 1) Keep-alive endpoint pinged by CaveOS Hub
   if (url.pathname === "/health") {
     res.writeHead(200, { "Content-Type": "text/plain" });
     res.end("ok");
     return;
   }
 
-  // 2) Diagnostic endpoint: /debug?id=aBkTkxKDduc (&client=web optional)
+  // Diagnostic endpoint: /debug?id=aBkTkxKDduc (&client=mweb optional)
   if (url.pathname === "/debug") {
     const id = (url.searchParams.get("id") || "aBkTkxKDduc").trim();
     const client = url.searchParams.get("client") || "";
@@ -59,7 +69,7 @@ http.createServer((req, res) => {
       res.end("Invalid video id");
       return;
     }
-    const args = [...getYtBaseArgs(client), "-F", `https://www.youtube.com/watch?v=${id}`];
+    const args = ["-v", ...getYtBaseArgs(client), "-F", `https://www.youtube.com/watch?v=${id}`];
     const proc = spawn("yt-dlp", args);
     let out = "";
     let err = "";
@@ -72,7 +82,6 @@ http.createServer((req, res) => {
     return;
   }
 
-  // 3) YouTube search endpoint
   if (url.pathname === "/search") {
     const q = (url.searchParams.get("q") || "").trim();
     if (!q) return sendJson(res, 400, { results: [] });
@@ -115,7 +124,6 @@ http.createServer((req, res) => {
     return;
   }
 
-  // 4) Convert YouTube audio -> 48kHz mono DFPWM (with /tmp caching)
   if (url.pathname === "/stream") {
     const id = (url.searchParams.get("id") || "").trim();
     if (!ID_RE.test(id)) {
@@ -170,7 +178,6 @@ http.createServer((req, res) => {
     yt.stdout.on("error", () => {});
     ff.stdin.on("error", () => {});
 
-    // Wait for the first audio byte before sending HTTP 200
     ff.stdout.on("data", (chunk) => {
       if (!headersSent) {
         headersSent = true;
